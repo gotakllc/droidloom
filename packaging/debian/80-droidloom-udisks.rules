@@ -1,0 +1,8 @@
+# Keep DroidLoom's internal Android filesystem images out of desktop volume lists.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="/usr/lib/droidloom/*", ENV{UDISKS_IGNORE}="1"
+
+# Android mounts APEX packages from these private paths after its root images are
+# attached. They are DroidLoom implementation details, not user-removable media.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="/system/apex/*", ENV{UDISKS_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="/system_ext/apex/*", ENV{UDISKS_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="/vendor/apex/*", ENV{UDISKS_IGNORE}="1"

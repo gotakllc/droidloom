@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = upgrade ]; then
+    # Keep one recoverable copy of the currently installed host executables.
+    # Android images and user data are intentionally not duplicated or touched.
+    rollback=/var/lib/droidloom/rollback/host-binaries
+    install -d -m 0700 "$rollback"
+    for binary in droidloomd droidloomctl droidloom-supervisor droidloom-wayland; do
+        if [ -x "/usr/bin/$binary" ]; then
+            cp -a "/usr/bin/$binary" "$rollback/$binary"
+        fi
+    done
+    if [ -x /usr/lib/droidloom/droidloom-package-helper ]; then
+        cp -a /usr/lib/droidloom/droidloom-package-helper "$rollback/droidloom-package-helper"
+    fi
+
+    if [ -r /etc/droidloom/cell.json ]; then
+        uid=$(python3 -c 'import json; print(json.load(open("/etc/droidloom/cell.json"))["host_uid"])')
+        if [ -S "/run/user/$uid/bus" ]; then
+            user=$(getent passwd "$uid" | cut -d: -f1)
+            runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                systemctl --user stop droidloom.service droidloom-applications.service || true
+        fi
+    fi
+    systemctl stop droidloomd.service || true
+fi

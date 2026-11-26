@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use droidloom_contracts::applications::desktop_file_id;
+
 pub struct Titles {
     applications: Option<PathBuf>,
 }
@@ -34,12 +36,37 @@ impl Titles {
             .and_then(|folder| label(folder, package))
             .unwrap_or_else(|| package.to_owned())
     }
+
+    /// The desktop-file ID GNOME uses to associate a live Wayland toplevel
+    /// with its launcher icon, or the Android package when no catalog entry
+    /// exists yet.
+    pub fn app_id(&self, package: &str) -> String {
+        self.applications
+            .as_deref()
+            .and_then(|folder| desktop_id(folder, package))
+            .unwrap_or_else(|| package.to_owned())
+    }
 }
 
 /// The name of the first managed entry for `package`, by file name.
 fn label(folder: &Path, package: &str) -> Option<String> {
+    managed_entries(folder).find_map(|path| entry_name(&fs::read_to_string(path).ok()?, package))
+}
+
+fn desktop_id(folder: &Path, package: &str) -> Option<String> {
+    managed_entries(folder).find_map(|path| {
+        let entry = fs::read_to_string(&path).ok()?;
+        let (user, component) = entry_identity(&entry, package)?;
+        let expected = desktop_file_id(user, component);
+        (path.file_stem()?.to_str()? == expected).then_some(expected)
+    })
+}
+
+fn managed_entries(folder: &Path) -> impl Iterator<Item = PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(folder)
-        .ok()?
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
             path.file_name()
@@ -48,9 +75,7 @@ fn label(folder: &Path, package: &str) -> Option<String> {
         })
         .collect();
     entries.sort();
-    entries
-        .iter()
-        .find_map(|path| entry_name(&fs::read_to_string(path).ok()?, package))
+    entries.into_iter()
 }
 
 fn entry_name(entry: &str, package: &str) -> Option<String> {
@@ -67,6 +92,35 @@ fn entry_name(entry: &str, package: &str) -> Option<String> {
         }
     }
     name.filter(|name| managed && matches && !name.trim().is_empty())
+}
+
+fn entry_matches(entry: &str, package: &str) -> bool {
+    let mut managed = false;
+    let mut matches = false;
+    for line in entry.lines() {
+        if line == "X-Droidloom-Managed=true" {
+            managed = true;
+        } else if let Some(value) = line.strip_prefix("X-Droidloom-Package=") {
+            matches = value == package;
+        }
+    }
+    managed && matches
+}
+
+fn entry_identity<'a>(entry: &'a str, package: &str) -> Option<(u32, &'a str)> {
+    if !entry_matches(entry, package) {
+        return None;
+    }
+    let mut component = None;
+    let mut user = None;
+    for line in entry.lines() {
+        if let Some(value) = line.strip_prefix("X-Droidloom-Component=") {
+            component = Some(value);
+        } else if let Some(value) = line.strip_prefix("X-Droidloom-User=") {
+            user = value.parse().ok();
+        }
+    }
+    Some((user?, component?))
 }
 
 /// Undoes the catalog's escaping of `\\`, `\n`, `\r` and `\t`; a title is
@@ -97,8 +151,9 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, package: &str) -> String {
+        let component = format!("{package}/.Main");
         format!(
-            "[Desktop Entry]\nType=Application\nName={name}\nStartupWMClass={package}\nX-Droidloom-Managed=true\nX-Droidloom-Package={package}\n"
+            "[Desktop Entry]\nType=Application\nName={name}\nStartupWMClass={package}\nX-Droidloom-Managed=true\nX-Droidloom-Package={package}\nX-Droidloom-Component={component}\nX-Droidloom-User=0\n"
         )
     }
 
@@ -108,12 +163,12 @@ mod tests {
         let folder = home.path().join(".local/share/applications");
         fs::create_dir_all(&folder).unwrap();
         fs::write(
-            folder.join("droidloom-0-settings.desktop"),
+            folder.join(format!("{}.desktop", desktop_file_id(0, "com.android.settings/.Main"))),
             entry("Settings", "com.android.settings"),
         )
         .unwrap();
         fs::write(
-            folder.join("droidloom-0-firefox.desktop"),
+            folder.join(format!("{}.desktop", desktop_file_id(0, "org.mozilla.firefox/.Main"))),
             entry("Firefox\\nNightly", "org.mozilla.firefox"),
         )
         .unwrap();
@@ -127,11 +182,35 @@ mod tests {
         assert_eq!(titles.title("org.mozilla.firefox"), "Firefox Nightly");
         assert_eq!(titles.title("org.example.plain"), "org.example.plain");
         assert_eq!(titles.title("org.example.missing"), "org.example.missing");
+        assert_eq!(
+            titles.app_id("com.android.settings"),
+            desktop_file_id(0, "com.android.settings/.Main")
+        );
+        assert_eq!(
+            titles.app_id("org.mozilla.firefox"),
+            desktop_file_id(0, "org.mozilla.firefox/.Main")
+        );
+        assert_eq!(titles.app_id("org.example.plain"), "org.example.plain");
     }
 
     #[test]
     fn relative_or_missing_homes_fall_back_to_the_package() {
         let titles = Titles::new(Some("relative".into()), None);
         assert_eq!(titles.title("com.android.settings"), "com.android.settings");
+    }
+
+    #[test]
+    fn app_id_rejects_a_mismatched_desktop_filename() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".local/share/applications");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("droidloom-not-the-contract-id.desktop"),
+            entry("Example", "org.example.app"),
+        )
+        .unwrap();
+
+        let titles = Titles::new(None, Some(home.path().into()));
+        assert_eq!(titles.app_id("org.example.app"), "org.example.app");
     }
 }

@@ -77,6 +77,21 @@ pub struct LogicalSize {
     pub height: u32,
 }
 
+/// A compositor state that can be requested again for a new toplevel.
+/// Minimized and tiled placement are deliberately excluded: Wayland provides
+/// no portable way to restore either one.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorableState {
+    /// Ordinary floating window.
+    #[default]
+    Normal,
+    /// Compositor-managed maximized window.
+    Maximized,
+    /// Output-filling fullscreen window.
+    Fullscreen,
+}
+
 impl LogicalSize {
     /// Construct and validate a logical extent.
     ///
@@ -306,7 +321,7 @@ impl WindowPolicyStore {
         let base = self.policy.applications.get(package).copied().map_or_else(
             || match default.mode {
                 LaunchMode::FitOutput => resolve_preference(default, bounds, output_size),
-                LaunchMode::Windowed => self.state.applications.get(package).copied().map_or_else(
+                LaunchMode::Windowed => self.state.applications.get(package).map(|entry| entry.size()).map_or_else(
                     || resolve_preference(default, bounds, output_size),
                     |remembered| remembered.clamped_to(bounds),
                 ),
@@ -337,7 +352,23 @@ impl WindowPolicyStore {
         if self.mode == SessionMode::Mobile {
             return Ok(false);
         }
-        if self.state.applications.get(package) == Some(&size) {
+        self.remember_window(package, size, RestorableState::Normal)
+    }
+
+    /// Atomically remember the floating restore size and a portable state.
+    pub fn remember_window(
+        &mut self,
+        package: &str,
+        size: LogicalSize,
+        state: RestorableState,
+    ) -> Result<bool, WindowPolicyError> {
+        validate_package(package)?;
+        size.validate()?;
+        if self.mode == SessionMode::Mobile {
+            return Ok(false);
+        }
+        let value = StoredWindow::Current(RememberedWindow { size, state });
+        if self.state.applications.get(package) == Some(&value) {
             return Ok(false);
         }
         if !self.state.applications.contains_key(package)
@@ -348,12 +379,20 @@ impl WindowPolicyStore {
             )));
         }
         let mut next = self.state.clone();
-        next.applications.insert(package.to_owned(), size);
+        next.applications.insert(package.to_owned(), value);
         if let Some(paths) = self.paths.as_ref() {
             write_document(&paths.state, &next)?;
         }
         self.state = next;
         Ok(true)
+    }
+
+    /// Return the last portable state for an application.
+    pub fn restored_state(&self, package: &str) -> RestorableState {
+        self.state
+            .applications
+            .get(package)
+            .map_or(RestorableState::Normal, StoredWindow::state)
     }
 
     /// Persist a default or package-specific launch preference.
@@ -448,7 +487,7 @@ impl PolicyDocument {
 struct StateDocument {
     schema: u32,
     #[serde(default)]
-    applications: BTreeMap<String, LogicalSize>,
+    applications: BTreeMap<String, StoredWindow>,
 }
 
 impl Default for StateDocument {
@@ -463,8 +502,33 @@ impl Default for StateDocument {
 impl StateDocument {
     fn validate(&self) -> Result<(), WindowPolicyError> {
         validate_schema(self.schema)?;
-        validate_map(&self.applications, |size| size.validate())
+        validate_map(&self.applications, |window| window.size().validate())
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum StoredWindow {
+    Legacy(LogicalSize),
+    Current(RememberedWindow),
+}
+
+impl StoredWindow {
+    const fn size(&self) -> LogicalSize {
+        match self { Self::Legacy(size) => *size, Self::Current(value) => value.size }
+    }
+
+    const fn state(&self) -> RestorableState {
+        match self { Self::Legacy(_) => RestorableState::Normal, Self::Current(value) => value.state }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RememberedWindow {
+    size: LogicalSize,
+    #[serde(default)]
+    state: RestorableState,
 }
 
 fn resolve_preference(
@@ -678,6 +742,48 @@ mod tests {
         assert_eq!(
             loaded.resolve_initial("com.android.settings", None, None, None, None),
             remembered
+        );
+    }
+
+    #[test]
+    fn portable_window_state_round_trips_with_its_floating_restore_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = WindowPolicyPaths::new(
+            directory.path().join("config/policy.json"),
+            directory.path().join("state/sizes.json"),
+        );
+        let mut store = WindowPolicyStore::load(paths.clone()).unwrap();
+        let floating = LogicalSize::new(910, 730).unwrap();
+        assert!(store
+            .remember_window("com.atakmap.app.civ", floating, RestorableState::Maximized)
+            .unwrap());
+
+        let loaded = WindowPolicyStore::load(paths).unwrap();
+        assert_eq!(loaded.restored_state("com.atakmap.app.civ"), RestorableState::Maximized);
+        assert_eq!(
+            loaded.resolve_initial("com.atakmap.app.civ", None, None, None, None),
+            floating
+        );
+    }
+
+    #[test]
+    fn legacy_size_only_state_remains_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = WindowPolicyPaths::new(
+            directory.path().join("config/policy.json"),
+            directory.path().join("state/sizes.json"),
+        );
+        fs::create_dir_all(paths.state.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.state,
+            r#"{"schema":1,"applications":{"com.atakmap.app.civ":{"width":800,"height":600}}}"#,
+        )
+        .unwrap();
+        let loaded = WindowPolicyStore::load(paths).unwrap();
+        assert_eq!(loaded.restored_state("com.atakmap.app.civ"), RestorableState::Normal);
+        assert_eq!(
+            loaded.resolve_initial("com.atakmap.app.civ", None, None, None, None),
+            LogicalSize::new(800, 600).unwrap()
         );
     }
 

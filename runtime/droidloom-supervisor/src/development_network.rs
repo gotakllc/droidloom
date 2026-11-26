@@ -17,6 +17,7 @@ use std::process::Stdio;
 use crate::CellSpec;
 use crate::development::DevelopmentError;
 use crate::dhcp_responder::{DhcpResponder, Lease};
+use crate::multicast_relay::MulticastRelay;
 
 const HOST_IPV4_CIDR: &str = "10.177.0.1/30";
 const CELL_IPV4_CIDR: &str = "10.177.0.2/32";
@@ -64,6 +65,7 @@ pub(crate) struct DevelopmentNetwork {
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
     dhcp: Option<DhcpResponder>,
+    multicast: Option<MulticastRelay>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +74,7 @@ enum NetworkResource {
     HostInterface,
     FilterTable,
     NatTable,
+    HostForwardRules,
     UfwForwardRule,
 }
 
@@ -84,6 +87,7 @@ impl DevelopmentNetwork {
             resources: Vec::new(),
             previous_ipv4_forward: None,
             dhcp: None,
+            multicast: None,
         };
 
         if let Err(error) = network.setup() {
@@ -107,9 +111,32 @@ impl DevelopmentNetwork {
             DhcpResponder::start(&self.names.host_interface, LEASE)
                 .map_err(|source| io_error("answer DHCP on the cell link", source))?,
         );
+        self.multicast = MulticastRelay::start(&self.names.host_interface)
+            .map_err(|source| io_error("relay ATAK multicast between the cell and host LAN", source))?;
         self.enable_forwarding()?;
         self.setup_rules()?;
+        self.setup_host_forwarding()?;
         self.setup_ufw_forwarding()
+    }
+
+    fn setup_host_forwarding(&mut self) -> Result<(), DevelopmentError> {
+        // Other software (notably Docker) can leave the legacy FORWARD base
+        // chain at DROP. A verdict in our separate nft base chain does not
+        // bypass a later base chain at the same hook priority, so install two
+        // exact transient rules ahead of those host-managed chains.
+        run_vec("iptables", &host_forward_arguments("-I", &self.names, true))?;
+        if let Err(error) = run_vec(
+            "iptables",
+            &host_forward_arguments("-I", &self.names, false),
+        ) {
+            let _ = run_vec(
+                "iptables",
+                &host_forward_arguments("-D", &self.names, true),
+            );
+            return Err(error);
+        }
+        self.resources.push(NetworkResource::HostForwardRules);
+        Ok(())
     }
 
     fn setup_ufw_forwarding(&mut self) -> Result<(), DevelopmentError> {
@@ -155,7 +182,9 @@ impl DevelopmentNetwork {
             &format!(
                 "link set lo up\n\
                  link set {CELL_INTERFACE} address {CELL_MAC}\n\
-                 link set {CELL_INTERFACE} up\n"
+                 link set {CELL_INTERFACE} up\n\
+                 route add default via {} dev {CELL_INTERFACE} onlink\n",
+                LEASE.server
             ),
         )
     }
@@ -189,6 +218,7 @@ impl DevelopmentNetwork {
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		iifname "{host}" ip saddr {CELL_IPV4_CIDR} tcp sport 5555 ct state established accept
+		iifname "{host}" ip saddr {CELL_IPV4_CIDR} ip daddr 239.2.3.1 udp dport 6969 accept
 		iifname "{host}" drop
 	}}
 	chain forward {{
@@ -217,10 +247,12 @@ table ip {nat_table} {{
     pub(crate) fn teardown(&mut self) -> Result<(), DevelopmentError> {
         let mut first_error = None;
         // Stop answering before the link goes away.
+        self.multicast = None;
         self.dhcp = None;
 
         while let Some(resource) = self.resources.pop() {
             let result = match resource {
+                NetworkResource::HostForwardRules => remove_host_forward_rules(&self.names),
                 NetworkResource::UfwForwardRule => remove_ufw_rule(&self.names),
                 NetworkResource::Namespace => run("ip", ["netns", "delete", &self.names.namespace]),
                 NetworkResource::HostInterface => {
@@ -262,6 +294,7 @@ table ip {nat_table} {{
         let mut first_error = None;
 
         record_error(&mut first_error, remove_ufw_rule(&names));
+        record_error(&mut first_error, remove_host_forward_rules(&names));
         record_error(
             &mut first_error,
             run_script(
@@ -322,6 +355,54 @@ table ip {nat_table} {{
     }
 }
 
+fn host_forward_arguments<'a>(
+    operation: &'a str,
+    names: &'a NetworkNames,
+    outbound: bool,
+) -> Vec<&'a str> {
+    let mut arguments = vec!["-w", operation, "FORWARD"];
+    if outbound {
+        arguments.extend(["-i", &names.host_interface, "-s", CELL_IPV4_CIDR]);
+    } else {
+        arguments.extend([
+            "-o",
+            &names.host_interface,
+            "-d",
+            CELL_IPV4_CIDR,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+        ]);
+    }
+    arguments.extend([
+        "-m",
+        "comment",
+        "--comment",
+        &names.namespace,
+        "-j",
+        "ACCEPT",
+    ]);
+    arguments
+}
+
+fn remove_host_forward_rules(names: &NetworkNames) -> Result<(), DevelopmentError> {
+    let mut first_error = None;
+    for outbound in [false, true] {
+        let check = host_forward_arguments("-C", names, outbound);
+        if command_succeeds_vec("iptables", &check)? {
+            record_error(
+                &mut first_error,
+                run_vec(
+                    "iptables",
+                    &host_forward_arguments("-D", names, outbound),
+                ),
+            );
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 fn ufw_rule_arguments<'a>(operation: &'a str, names: &'a NetworkNames) -> [&'a str; 13] {
     [
         "-w",
@@ -371,6 +452,31 @@ fn command_succeeds<const N: usize>(
         .status()
         .map(|status| status.success())
         .map_err(|source| io_error(&format!("execute {program}"), source))
+}
+
+fn command_succeeds_vec(program: &str, args: &[&str]) -> Result<bool, DevelopmentError> {
+    droidloom_cpu_placement::command(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .map_err(|source| io_error(&format!("execute {program}"), source))
+}
+
+fn run_vec(program: &str, args: &[&str]) -> Result<(), DevelopmentError> {
+    let status = droidloom_cpu_placement::command(program)
+        .args(args)
+        .status()
+        .map_err(|source| io_error(&format!("execute {program}"), source))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(DevelopmentError::Command {
+            program: program.into(),
+            status,
+        })
+    }
 }
 
 fn namespace_exists(namespace: &str) -> bool {

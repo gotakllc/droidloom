@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -x /usr/lib/droidloom/droidloom-package-helper ]; then
+    /usr/lib/droidloom/droidloom-package-helper before-remove
+fi
+

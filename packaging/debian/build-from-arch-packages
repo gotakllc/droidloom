@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+    echo "usage: $0 RUNTIME.pkg.tar.zst IMAGE.pkg.tar.zst BASE.pkg.tar.zst" >&2
+    exit 2
+fi
+
+runtime_archive=$(readlink -f "$1")
+image_archive=$(readlink -f "$2")
+base_archive=$(readlink -f "$3")
+source_root=$(cd "$(dirname "$0")/../.." && pwd)
+output="$source_root/dist/debian"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+package_version() {
+    tar --zstd -xOf "$1" .PKGINFO | sed -n 's/^pkgver = //p'
+}
+
+runtime_version=$(package_version "$runtime_archive")
+image_version=$(package_version "$image_archive")
+base_version=$(package_version "$base_archive")
+[[ "$runtime_version" == "$image_version" ]] || {
+    echo "runtime and image versions differ" >&2
+    exit 2
+}
+
+debian_version=${runtime_version/-/+}
+debian_base_version=${base_version/-/+}
+mkdir -p "$output"
+
+build_package() {
+    local name=$1 archive=$2 version=$3 depends=$4 description=$5 root
+    root="$work/$name"
+    mkdir -p "$root/DEBIAN"
+    tar --zstd -xf "$archive" -C "$root" \
+        --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO \
+        --exclude=usr/share/libalpm
+    cat > "$root/DEBIAN/control" <<EOF
+Package: $name
+Version: $version
+Architecture: amd64
+Maintainer: Local Droidloom Ubuntu Port <root@localhost>
+Homepage: https://github.com/denialwm/droidloom
+Section: misc
+Priority: optional
+Description: $description
+ Repacked from the official Droidloom payload for Ubuntu.
+EOF
+    if [[ -n "$depends" ]]; then
+        sed -i "/^Description:/i Depends: $depends" "$root/DEBIAN/control"
+    fi
+    find "$root" -type d -exec chmod 0755 {} +
+    dpkg-deb --root-owner-group --build "$root" "$output/${name}_${version}_amd64.deb"
+}
+
+if [[ "${DROIDLOOM_RUNTIME_ONLY:-0}" != 1 ]]; then
+    build_package droidloom-base "$base_archive" "$debian_base_version" \
+        "" "Android system partitions for Droidloom"
+    build_package droidloom-image "$image_archive" "$debian_version" \
+        "droidloom-base (= $debian_base_version)" "Droidloom Android components"
+fi
+build_package droidloom-runtime "$runtime_archive" "$debian_version" \
+    "droidloom-image (= $debian_version), libc6, libgcc-s1, libgbm1, libdrm2, libwayland-client0, libdecor-0-0, libdecor-0-plugin-1-gtk, libxkbcommon0, libpipewire-0.3-0t64, pipewire, systemd, polkitd, util-linux, e2fsprogs, iproute2, nftables, iptables, adb, libvulkan1, tar, zstd" \
+    "Android applications in native Wayland windows"
+
+runtime_root="$work/droidloom-runtime"
+install -D -m 0644 "$source_root/packaging/debian/80-droidloom-udisks.rules" \
+    "$runtime_root/usr/lib/udev/rules.d/80-droidloom-udisks.rules"
+install -D -m 0644 "$source_root/packaging/debian/droidloom.conf" \
+    "$runtime_root/usr/lib/modules-load.d/droidloom.conf"
+
+# Ubuntu's generic kernel exposes its config in /boot instead of
+# /proc/config.gz. Android 17 treats the missing proc file as fatal while
+# reading CONFIG_VMAP_STACK, so install a narrowly patched runtime override.
+mkdir -p "$work/base-image"
+tar --zstd -xOf "$base_archive" usr/lib/droidloom/images/images/system.img \
+    > "$work/base-image/system.img"
+dump.erofs --cat --path=/system/lib64/libandroid_runtime.so \
+    "$work/base-image/system.img" > "$work/base-image/libandroid_runtime.so"
+"$source_root/packaging/debian/patch-android-runtime" \
+    "$work/base-image/libandroid_runtime.so" \
+    "$runtime_root/usr/lib/droidloom/ubuntu/lib64/libandroid_runtime.so"
+python3 - "$runtime_root/usr/share/droidloom/cell-template.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+data = json.loads(path.read_text())
+override = {
+    "source": "/usr/lib/droidloom/ubuntu/lib64/libandroid_runtime.so",
+    "target": "/system/lib64/libandroid_runtime.so",
+}
+items = data["android_file_overrides"]
+items[:] = [item for item in items if item["target"] != override["target"]]
+items.append(override)
+path.write_text(json.dumps(data, indent=2) + "\n")
+PY
+if [[ -n "${DROIDLOOM_HOST_BINARIES:-}" ]]; then
+    for binary in droidloomd droidloomctl droidloom-supervisor droidloom-wayland \
+        droidloom-applications droidloom-doctor; do
+        install -m 0755 "$DROIDLOOM_HOST_BINARIES/$binary" \
+            "$runtime_root/usr/bin/$binary"
+    done
+    install -m 0755 "$DROIDLOOM_HOST_BINARIES/droidloom-package-helper" \
+        "$runtime_root/usr/lib/droidloom/droidloom-package-helper"
+fi
+install -m 0755 "$source_root/packaging/debian/runtime-preinst" "$runtime_root/DEBIAN/preinst"
+install -m 0755 "$source_root/packaging/debian/runtime-postinst" "$runtime_root/DEBIAN/postinst"
+install -m 0755 "$source_root/packaging/debian/runtime-prerm" "$runtime_root/DEBIAN/prerm"
+install -m 0755 "$source_root/packaging/debian/runtime-postrm" "$runtime_root/DEBIAN/postrm"
+dpkg-deb --root-owner-group --build "$runtime_root" \
+    "$output/droidloom-runtime_${debian_version}_amd64.deb"
+
+printf 'Built Ubuntu packages in %s\n' "$output"

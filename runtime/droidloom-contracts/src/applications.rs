@@ -14,6 +14,16 @@ pub fn application_id(user: u32, component: &str) -> String {
     hex::encode(digest.finalize())[..32].to_owned()
 }
 
+/// The desktop-file ID and icon name exported for one Android launcher.
+///
+/// Wayland compositors match a toplevel's application ID against this value
+/// (without the `.desktop` suffix), so all producers must use the same
+/// spelling.
+#[must_use]
+pub fn desktop_file_id(user: u32, component: &str) -> String {
+    format!("droidloom-{}", application_id(user, component))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23,6 +33,10 @@ mod tests {
         assert_eq!(
             application_id(0, "org.mozilla.firefox/org.mozilla.fenix.HomeActivity"),
             "9051d914308e4ce692296d67fbb969a2"
+        );
+        assert_eq!(
+            desktop_file_id(0, "org.mozilla.firefox/org.mozilla.fenix.HomeActivity"),
+            "droidloom-9051d914308e4ce692296d67fbb969a2"
         );
     }
 }

@@ -462,6 +462,7 @@ pub fn start_development_cell(
     crate::host_storage::open_metadata(&spec.data_dir)
         .map_err(|source| io_error("open Android metadata storage", source))?;
     prepare_host_directories(spec)?;
+    repair_droidloom_wifi_profile(&spec.data_dir)?;
     let mut network = match DevelopmentNetwork::create(spec) {
         Ok(network) => network,
         Err(error) => {
@@ -489,8 +490,11 @@ pub fn start_development_cell(
             OsStr::new("--ipc"),
             OsStr::new("--uts"),
             OsStr::new("--fork"),
+            // `--kill-child=TERM` is available in both Arch and Ubuntu's
+            // util-linux. Do not require the newer Arch-only
+            // `--forward-signals`: Droidloom signals the namespace owner
+            // directly and this option already terminates Android PID 1.
             OsStr::new("--kill-child=TERM"),
-            OsStr::new("--forward-signals"),
             OsStr::new("--propagation=private"),
             entry_executable.as_os_str(),
             OsStr::new("development-enter"),
@@ -541,6 +545,46 @@ pub fn start_development_cell(
             Err(io_error("execute networked unshare", source))
         }
     }
+}
+
+/// Re-enable only Droidloom's synthetic access point before Android reads its
+/// Wi-Fi store. Android can permanently disable this profile after a transient
+/// host connectivity failure, which otherwise prevents DHCP on every later
+/// boot. The SystemUI provisioner performs the same repair for new images;
+/// this bounded migration also heals existing data with older images.
+fn repair_droidloom_wifi_profile(data_dir: &Path) -> Result<(), DevelopmentError> {
+    let path = data_dir.join(
+        "data/misc/apexdata/com.android.wifi/WifiConfigStore.xml",
+    );
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 1024 * 1024 {
+        return Err(DevelopmentError::InvalidInput(format!(
+            "Android Wi-Fi store is not a bounded regular file: {}",
+            path.display()
+        )));
+    }
+    let original = fs::read_to_string(&path)
+        .map_err(|source| io_error("read Android Wi-Fi store", source))?;
+    if !original.contains("&quot;Droidloom&quot;") {
+        return Ok(());
+    }
+    let repaired = original
+        .replace(
+            "<string name=\"SelectionStatus\">NETWORK_SELECTION_PERMANENTLY_DISABLED</string>",
+            "<string name=\"SelectionStatus\">NETWORK_SELECTION_ENABLED</string>",
+        )
+        .replace(
+            "<string name=\"DisableReason\">NETWORK_SELECTION_DISABLED_NO_INTERNET_PERMANENT</string>",
+            "<string name=\"DisableReason\">NETWORK_SELECTION_ENABLE</string>",
+        );
+    if repaired == original {
+        return Ok(());
+    }
+    fs::write(&path, repaired).map_err(|source| io_error("repair Android Wi-Fi store", source))?;
+    eprintln!("droidloom-supervisor: re-enabled the saved Droidloom Wi-Fi profile");
+    Ok(())
 }
 
 /// Remove deterministic host residue from a previously interrupted cell.
@@ -2914,5 +2958,25 @@ mod tests {
                 0o444
             );
         }
+    }
+
+    #[test]
+    fn old_images_reenable_only_the_saved_droidloom_wifi_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root
+            .path()
+            .join("data/misc/apexdata/com.android.wifi/WifiConfigStore.xml");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(
+            &store,
+            "<WifiConfigStoreData><string name=\"SSID\">&quot;Droidloom&quot;</string><NetworkStatus><string name=\"SelectionStatus\">NETWORK_SELECTION_PERMANENTLY_DISABLED</string><string name=\"DisableReason\">NETWORK_SELECTION_DISABLED_NO_INTERNET_PERMANENT</string></NetworkStatus></WifiConfigStoreData>",
+        )
+        .unwrap();
+
+        repair_droidloom_wifi_profile(root.path()).unwrap();
+        let repaired = fs::read_to_string(store).unwrap();
+        assert!(repaired.contains("NETWORK_SELECTION_ENABLED"));
+        assert!(repaired.contains("NETWORK_SELECTION_ENABLE</string>"));
+        assert!(!repaired.contains("NO_INTERNET_PERMANENT"));
     }
 }

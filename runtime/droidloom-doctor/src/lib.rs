@@ -174,6 +174,9 @@ pub fn probe(options: &ProbeOptions) -> Report {
     checks.push(check_seccomp(&view, &kernel));
     checks.push(check_network_isolation(&view, &kernel));
     checks.extend(check_graphics(&view, &kernel));
+    if view.is_real_root() {
+        checks.extend(check_runtime_installation(&view));
+    }
     checks.push(check_mount_filesystems(&view));
     checks.push(check_lsm(&view));
     if let Some(path) = &options.image_manifest {
@@ -203,6 +206,89 @@ pub fn probe(options: &ProbeOptions) -> Report {
         blocker_count,
         checks,
     }
+}
+
+fn check_runtime_installation(view: &HostView) -> Vec<Check> {
+    let binaries = [
+        "/usr/bin/droidloomd",
+        "/usr/bin/droidloomctl",
+        "/usr/bin/droidloom-supervisor",
+        "/usr/bin/droidloom-wayland",
+    ];
+    let missing: Vec<&str> = binaries
+        .iter()
+        .copied()
+        .filter(|path| !view.exists(path))
+        .collect();
+    let host_tools = if missing.is_empty() {
+        check(
+            "runtime.host_tools",
+            "Installed host tools",
+            CheckStatus::Pass,
+            false,
+            vec!["all four lifecycle and presenter executables are installed".into()],
+            None,
+        )
+    } else {
+        check(
+            "runtime.host_tools",
+            "Installed host tools",
+            CheckStatus::Fail,
+            true,
+            vec![format!("missing: {}", missing.join(", "))],
+            Some("Reinstall the matching droidloom-runtime package.".into()),
+        )
+    };
+
+    let decor_library = [
+        "/usr/lib/x86_64-linux-gnu/libdecor-0.so.0",
+        "/usr/lib64/libdecor-0.so.0",
+    ]
+    .iter()
+    .any(|path| view.exists(path));
+    let decor_plugin = [
+        "/usr/lib/x86_64-linux-gnu/libdecor/plugins-1/libdecor-gtk.so",
+        "/usr/lib64/libdecor/plugins-1/libdecor-gtk.so",
+    ]
+    .iter()
+    .any(|path| view.exists(path));
+    let native_windows = if decor_library && decor_plugin {
+        check(
+            "runtime.native_windows",
+            "Native desktop decorations",
+            CheckStatus::Pass,
+            false,
+            vec!["libdecor and its GTK plugin are installed".into()],
+            None,
+        )
+    } else {
+        check(
+            "runtime.native_windows",
+            "Native desktop decorations",
+            CheckStatus::Fail,
+            true,
+            vec![format!(
+                "libdecor library: {}; GTK plugin: {}",
+                decor_library, decor_plugin
+            )],
+            Some("Install libdecor-0-0 and libdecor-0-plugin-1-gtk.".into()),
+        )
+    };
+
+    let configured = view.exists("/etc/droidloom/cell.json");
+    let cell = check(
+        "runtime.cell_configuration",
+        "Cell configuration",
+        if configured { CheckStatus::Pass } else { CheckStatus::Warning },
+        false,
+        vec![if configured {
+            "/etc/droidloom/cell.json is present".into()
+        } else {
+            "Droidloom has not been configured for a desktop user".into()
+        }],
+        (!configured).then(|| "Run droidloomctl start as the intended desktop user.".into()),
+    );
+    vec![host_tools, native_windows, cell]
 }
 
 #[derive(Clone, Debug)]

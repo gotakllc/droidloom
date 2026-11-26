@@ -11,8 +11,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use droidloom_contracts::applications::application_id;
+use droidloom_contracts::applications::{application_id, desktop_file_id};
 use droidloom_supervisor::control::{
     AndroidApplication, ControlRequest, DEFAULT_CONTROL_SOCKET, parse_launch_resolution, request,
 };
@@ -71,6 +72,33 @@ impl CatalogPaths {
             icons,
             manifest,
         }
+    }
+}
+
+/// Ask installed desktop helpers to refresh their derived launcher and icon
+/// caches. Missing helpers are normal on minimal desktops; the source files
+/// remain authoritative and shell directory monitors still see the update.
+pub fn refresh_desktop_caches(paths: &CatalogPaths) {
+    run_cache_tool(
+        "update-desktop-database",
+        &[paths.applications.as_os_str()],
+    );
+    if let Some(theme) = paths.icons.ancestors().nth(2) {
+        run_cache_tool(
+            "gtk-update-icon-cache",
+            &["--force".as_ref(), "--ignore-theme-index".as_ref(), theme.as_os_str()],
+        );
+    }
+}
+
+fn run_cache_tool(program: &str, arguments: &[&std::ffi::OsStr]) {
+    match Command::new(program).args(arguments).status() {
+        Ok(status) if !status.success() => {
+            eprintln!("droidloom-applications: {program} exited with {status}");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("droidloom-applications: could not run {program}: {error}"),
     }
 }
 
@@ -315,7 +343,7 @@ pub fn reconcile(
         .iter()
         .filter(|application| {
             let id = application_id(source.user(), &application.component);
-            let path = paths.icons.join(format!("droidloom-{id}.png"));
+            let path = paths.icons.join(format!("{}.png", desktop_file_id(source.user(), &application.component)));
             !previous.applications.get(&id).is_some_and(|entry| {
                 entry.component == application.component
                     && entry.has_icon
@@ -338,8 +366,8 @@ pub fn reconcile(
 
     for application in &applications {
         let id = application_id(source.user(), &application.component);
-        let desktop_name = format!("droidloom-{id}.desktop");
-        let icon_name = format!("droidloom-{id}");
+        let icon_name = desktop_file_id(source.user(), &application.component);
+        let desktop_name = format!("{icon_name}.desktop");
         let icon_file = format!("{icon_name}.png");
         let icon_path = paths.icons.join(&icon_file);
         let old = previous.applications.get(&id);
@@ -594,24 +622,18 @@ fn preserved_resolution(path: &Path) -> Result<Option<String>, CatalogError> {
     }
     let content =
         fs::read_to_string(path).map_err(|error| io_error("read desktop resolution", error))?;
-    let mut in_entry = false;
     let mut resolution = None;
     for line in content.lines() {
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-        }
-        if in_entry {
-            if let Some(value) = line.strip_prefix("X-Droidloom-Resolution=") {
-                if resolution.is_some() {
-                    return Err(CatalogError::InvalidApplication(
-                        "duplicate desktop launch resolution".into(),
-                    ));
-                }
-                resolution = Some(
-                    parse_launch_resolution(value)
-                        .map_err(|error| CatalogError::InvalidApplication(error.to_string()))?,
-                );
+        if let Some(value) = line.strip_prefix("X-Droidloom-Resolution=") {
+            if resolution.is_some() {
+                return Err(CatalogError::InvalidApplication(
+                    "duplicate desktop launch resolution".into(),
+                ));
             }
+            resolution = Some(
+                parse_launch_resolution(value)
+                    .map_err(|error| CatalogError::InvalidApplication(error.to_string()))?,
+            );
         }
     }
     Ok(resolution)
@@ -619,7 +641,12 @@ fn preserved_resolution(path: &Path) -> Result<Option<String>, CatalogError> {
 
 fn with_launch_resolution(desktop: String, resolution: &str) -> String {
     let mut result = String::new();
+    let mut metadata_written = false;
     for line in desktop.lines() {
+        if !metadata_written && line.starts_with('[') && line != "[Desktop Entry]" {
+            result.push_str(&format!("X-Droidloom-Resolution={resolution}\n\n"));
+            metadata_written = true;
+        }
         result.push_str(line);
         if line.starts_with("Exec=") {
             result.push_str(" --resolution ");
@@ -627,14 +654,17 @@ fn with_launch_resolution(desktop: String, resolution: &str) -> String {
         }
         result.push('\n');
     }
-    result.push_str(&format!("X-Droidloom-Resolution={resolution}\n"));
+    if !metadata_written {
+        result.push_str(&format!("X-Droidloom-Resolution={resolution}\n"));
+    }
     result
 }
 
 fn desktop_entry(application: &AndroidApplication, user: u32, icon: Option<&str>) -> String {
     let icon = icon.unwrap_or("application-x-executable");
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nComment=Android application via Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass={}\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n",
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nGenericName=Android Application\nComment=Run {} with Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass={}\nCategories=Utility;\nKeywords=Android;Droidloom;{};\nActions=Launch;\nX-GNOME-UsesNotifications=true\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n\n[Desktop Action Launch]\nName=Open\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}\n",
+        escape_desktop_value(&application.name),
         escape_desktop_value(&application.name),
         application.package,
         application.component,
@@ -642,8 +672,12 @@ fn desktop_entry(application: &AndroidApplication, user: u32, icon: Option<&str>
         icon,
         application.package,
         application.package,
+        application.package,
         application.component,
-        user
+        user,
+        application.package,
+        application.component,
+        user,
     )
 }
 
@@ -1078,6 +1112,13 @@ mod tests {
         );
         let entry = desktop_entry(&application, 0, Some("droidloom-icon"));
         assert!(entry.contains("Name=Firefox\\nAndroid"));
+        assert!(entry.contains("GenericName=Android Application\n"));
+        assert!(entry.contains("Categories=Utility;\n"));
+        assert!(entry.contains("Keywords=Android;Droidloom;org.mozilla.firefox;\n"));
+        assert!(entry.contains("Actions=Launch;\n"));
+        assert!(entry.contains("X-GNOME-UsesNotifications=true\n"));
+        assert!(entry.contains("[Desktop Action Launch]\nName=Open\n"));
+        assert!(entry.contains("Icon=droidloom-icon\n"));
         assert!(entry.contains(
             "Exec=/usr/bin/droidloomctl launch org.mozilla.firefox --component org.mozilla.firefox/.App --user 0"
         ));

@@ -195,8 +195,8 @@ fn host_presentation_is_ordinary_wayland_without_plugin_artifacts() {
     let presenter = fs::read_to_string(root.join("graphics/droidloom-wayland/src/main.rs"))
         .expect("read Wayland presenter");
     for required in [
-        "create_window",
-        "set_app_id",
+        "self.decor.decorate",
+        "self.titles.app_id",
         "get_default_feedback",
         "set_acquire_point",
         "set_release_point",

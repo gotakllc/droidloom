@@ -1,6 +1,5 @@
 //! Host-authorized activation for Android's existing task windows.
 use crate::{App, TaskObjectId};
-use smithay_client_toolkit::shell::WaylandSurface;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -205,7 +204,7 @@ impl Dispatch<XdgActivationTokenV1, (TaskObjectId, u64)> for App {
             if let Some(token) = state.activation.tokens.complete(data.0, data.1, token)
                 && let Some(manager) = &state.activation.manager
             {
-                manager.activate(token, window.wl_surface());
+                manager.activate(token, window);
             }
         }
     }

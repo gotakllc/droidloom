@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+systemctl daemon-reload || true
+modprobe binder_linux || true
+if [ -x /usr/lib/droidloom/droidloom-package-helper ]; then
+    /usr/lib/droidloom/droidloom-package-helper after-install
+fi
+
+# The application catalog is per-user. Refresh its standard caches after an
+# upgrade so GNOME immediately associates libdecor app IDs with APK icons.
+if [ -r /etc/droidloom/cell.json ]; then
+    uid=$(python3 -c 'import json; print(json.load(open("/etc/droidloom/cell.json"))["host_uid"])')
+    user=$(getent passwd "$uid" | cut -d: -f1)
+    home=$(getent passwd "$uid" | cut -d: -f6)
+    if [ -n "$user" ] && [ -d "$home/.local/share" ]; then
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            runuser -u "$user" -- update-desktop-database "$home/.local/share/applications" || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            runuser -u "$user" -- gtk-update-icon-cache -f -t "$home/.local/share/icons/hicolor" || true
+        fi
+    fi
+fi

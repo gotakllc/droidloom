@@ -15,6 +15,7 @@ mod input_time;
 mod insets;
 mod keyboard_layout;
 mod layers;
+mod libdecor;
 mod notifications;
 mod presentation_audit;
 mod readiness;
@@ -25,9 +26,9 @@ mod titles;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
@@ -47,16 +48,16 @@ use droidloom_denial_protocol::{
     PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
 };
 use droidloom_syncobj::{SyncobjDevice, WaylandTimeline};
-use droidloom_window_policy::{LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore};
+use droidloom_window_policy::{
+    LogicalSize, RestorableState, SessionMode, WindowPolicyPaths, WindowPolicyStore,
+};
 use gbm::{BufferObject, Device as GbmDevice, Modifier};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::dmabuf::{DmabufFeedback, DmabufHandler, DmabufState};
-use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::presentation_time::{
     PresentTime, PresentationTimeHandler, PresentationTimeState,
 };
-use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::{
@@ -65,11 +66,7 @@ use smithay_client_toolkit::seat::keyboard::{
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
-use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
-use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler,
-};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use thiserror::Error;
 use wayland_client::globals::{BindError, registry_queue_init};
 use wayland_client::protocol::{
@@ -98,10 +95,6 @@ use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::
 };
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
-};
-use wayland_protocols::xdg::decoration::zv1::client::{
-    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
 use wayland_protocols_wlr::output_power_management::v1::client::{
     zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
@@ -256,16 +249,28 @@ struct SceneFeedback {
 }
 const MAX_SCENE_FEEDBACK: usize = 8;
 
+fn advertise_task_fullscreen(mode: SessionMode) -> bool {
+    mode == SessionMode::Mobile
+}
+
+fn restorable_state(state: libdecor::WindowState) -> RestorableState {
+    if state.maximized() {
+        RestorableState::Maximized
+    } else if state.fullscreen() {
+        RestorableState::Fullscreen
+    } else {
+        RestorableState::Normal
+    }
+}
+
 struct TaskWindow {
     timeline: frame_timeline::Timeline,
     layers: Option<layers::Stream>,
     package: String,
     android_task: Option<u64>,
     input_route: Option<input::Route>,
-    window: Option<Window>,
-    /// Asks Denial to draw the titlebar. Held here, not by SCTK, so it can be
-    /// destroyed before the toplevel as xdg-decoration requires.
-    decoration: Option<ZxdgToplevelDecorationV1>,
+    window: Option<wl_surface::WlSurface>,
+    frame: Option<libdecor::DecorFrame>,
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     sync_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
@@ -303,6 +308,10 @@ struct TaskWindow {
     /// The Android window hid the status bar, and the toplevel asked to be
     /// fullscreen. The compositor decides; this only avoids repeating.
     fullscreen: bool,
+    /// Last compositor-confirmed floating geometry. Maximized/fullscreen
+    /// configures must never replace the size GNOME restores to.
+    floating_size: Option<LogicalSize>,
+    window_state: libdecor::WindowState,
     /// Present while Android lays the window out around the on-screen
     /// keyboard instead of the compositor moving it.
     keyboard_inset: Option<insets::DenialKeyboardInsetV1>,
@@ -332,7 +341,7 @@ impl TaskWindow {
     }
 
     fn surface(&self) -> Option<&wl_surface::WlSurface> {
-        self.window.as_ref().map(Window::wl_surface)
+        self.window.as_ref()
     }
 }
 
@@ -392,7 +401,7 @@ struct App {
     dmabuf_state: DmabufState,
     feedback: Option<DmabufFeedback>,
     compositor: CompositorState,
-    xdg_shell: XdgShell,
+    shm: Shm,
     insets_manager: Option<insets::DenialInsetsManagerV1>,
     frame_timeline_manager: Option<frame_timeline::Manager>,
     clock: clock::Clock,
@@ -405,6 +414,9 @@ struct App {
     /// only when the compositor offers no linear buffers.
     gpu_targets: std::cell::OnceCell<Option<gpu_layouts::Targets>>,
     listener: DenialEndpointListener,
+    /// Desktop keeps Android immersive mode inside a managed host window;
+    /// mobile may promote it to an output-filling toplevel.
+    session_mode: SessionMode,
     window_policy: WindowPolicyStore,
     /// The density each task gets on the output it is on.
     densities: density::Densities,
@@ -414,6 +426,8 @@ struct App {
     new_task_density: Option<u32>,
     endpoint: Option<DenialEndpoint>,
     tasks: BTreeMap<TaskObjectId, TaskWindow>,
+    // Declared after tasks so frames are dropped before their owning context.
+    decor: libdecor::DecorContext,
     task_work: readiness::Tasks,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -881,33 +895,32 @@ impl App {
         if !headless && let Err(error) = self.window_policy.reload_policy() {
             eprintln!("Droidloom kept the last valid window policy: {error}");
         }
-        let (window, decoration, viewport, fractional_scale, sync_surface, keyboard_inset) =
+        let (window, frame, viewport, fractional_scale, sync_surface, keyboard_inset) =
             if headless {
                 (None, None, None, None, None, None)
             } else {
                 let surface = self.compositor.create_surface(qh);
-                // The compositor draws the titlebar that moves the window: the
-                // whole surface belongs to the Android app. One without
-                // xdg-decoration leaves the window undecorated. The decoration is
-                // ours rather than SCTK's: SCTK destroys it only when its last
-                // Window clone drops, after we have destroyed the toplevel.
-                let window = self
-                    .xdg_shell
-                    .create_window(surface, WindowDecorations::None, qh);
-                let decoration = ProvidesBoundGlobal::<ZxdgDecorationManagerV1, 1>::bound_global(
-                    &self.xdg_shell,
-                )
-                .ok()
-                .map(|manager| {
-                    let decoration = manager.get_toplevel_decoration(window.xdg_toplevel(), qh, ());
-                    decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-                    decoration
-                });
-                window.set_title(self.titles.title(package));
-                window.set_app_id(package.to_owned());
-                window.set_min_size(Some((1, 1)));
+                let initial = self.window_policy.resolve_initial(
+                    package,
+                    None,
+                    None,
+                    None,
+                    self.host_logical_canvas_size(),
+                );
+                let title = CString::new(self.titles.title(package)).map_err(|_| PresenterError::Configuration("window title contains NUL"))?;
+                let app_id = CString::new(self.titles.app_id(package)).map_err(|_| PresenterError::Configuration("app id contains NUL"))?;
+                let raw_surface = surface.id().as_ptr().cast();
+                // SAFETY: the wl_surface belongs to this context's live display and
+                // remains owned by TaskWindow until its libdecor frame is dropped.
+                let mut frame = unsafe { self.decor.decorate(raw_surface, &title, &app_id, (initial.width, initial.height)) }
+                    .ok_or(PresenterError::Configuration("libdecor could not create native window"))?;
+                match self.window_policy.restored_state(package) {
+                    RestorableState::Normal => {}
+                    RestorableState::Maximized => frame.maximize(),
+                    RestorableState::Fullscreen => frame.fullscreen(),
+                }
                 if let Some(manager) = &self.insets_manager {
-                    manager.set_self_managed(window.wl_surface());
+                    manager.set_self_managed(&surface);
                 }
                 // Only when Android can take the keyboard's height; otherwise the
                 // compositor keeps moving the window clear of the keyboard.
@@ -920,25 +933,25 @@ impl App {
                             .as_ref()
                             .is_some_and(DenialEndpoint::keyboard_inset)
                     })
-                    .map(|manager| manager.get_keyboard_inset(window.wl_surface(), qh, object));
+                    .map(|manager| manager.get_keyboard_inset(&surface, qh, object));
                 // fractional-scale-v1 keeps the wl_surface at scale 1 and uses a
                 // viewport to map the higher-resolution buffer into XDG logical
                 // coordinates.
-                window.wl_surface().set_buffer_scale(1);
-                let viewport = self.viewporter.get_viewport(window.wl_surface(), qh, ());
+                surface.set_buffer_scale(1);
+                let viewport = self.viewporter.get_viewport(&surface, qh, ());
                 let fractional_scale = self.fractional_scale_manager.get_fractional_scale(
-                    window.wl_surface(),
+                    &surface,
                     qh,
                     object,
                 );
                 let sync_surface = self
                     .sync_manager
                     .as_ref()
-                    .map(|manager| manager.get_surface(window.wl_surface(), qh, ()));
-                window.commit();
+                    .map(|manager| manager.get_surface(&surface, qh, ()));
+                surface.commit();
                 (
-                    Some(window),
-                    decoration,
+                    Some(surface),
+                    Some(frame),
                     Some(viewport),
                     Some(fractional_scale),
                     sync_surface,
@@ -950,7 +963,7 @@ impl App {
             TaskWindow {
                 timeline: frame_timeline::Timeline::new(
                     self.frame_timeline_manager.as_ref(),
-                    window.as_ref().map(Window::wl_surface),
+                    window.as_ref(),
                     qh,
                 ),
                 layers: None,
@@ -958,7 +971,7 @@ impl App {
                 android_task: None,
                 input_route: None,
                 window,
-                decoration,
+                frame,
                 viewport,
                 fractional_scale,
                 sync_surface,
@@ -986,6 +999,8 @@ impl App {
                 hide_due: None,
                 idle_inhibitor: None,
                 fullscreen: false,
+                floating_size: None,
+                window_state: libdecor::WindowState::default(),
                 keyboard_inset,
                 keyboard_logical: 0,
                 keyboard_sent: None,
@@ -1041,7 +1056,12 @@ impl App {
                     .get(&object)
                     .expect("configured task exists")
                     .package;
-                if let Err(error) = self.window_policy.remember(package, configure.size) {
+                let state = self.tasks.get(&object).expect("configured task exists").window_state;
+                let restored = restorable_state(state);
+                let stable_size = self.tasks.get(&object)
+                    .and_then(|task| task.floating_size)
+                    .unwrap_or(configure.size);
+                if let Err(error) = self.window_policy.remember_window(package, stable_size, restored) {
                     // Persistence failure is non-fatal to an otherwise valid frame.
                     eprintln!("Droidloom could not remember {package} window size: {error}");
                 }
@@ -1116,6 +1136,10 @@ impl App {
                 Transform::Normal,
                 refresh,
             )?;
+        eprintln!(
+            "Droidloom resized task: object={object:?} logical={width}x{height} buffer={buffer_width}x{buffer_height} scale={scale_120}/{} configure={serial}",
+            FRACTIONAL_SCALE_DENOMINATOR
+        );
         self.task_work.mark(object, readiness::CONFIG);
         // Only a peer that negotiated demand allocation may configure an
         // empty pool. Bootstrap can request its targets through the same
@@ -1731,10 +1755,7 @@ impl App {
         self.activation.remove(object);
         if let Some(mut task) = self.tasks.remove(&object) {
             task.timeline.stop();
-            // Before the Window drops and SCTK destroys the toplevel.
-            if let Some(decoration) = task.decoration.take() {
-                decoration.destroy();
-            }
+            task.frame.take();
             if let Some(fractional_scale) = task.fractional_scale.take() {
                 fractional_scale.destroy();
             }
@@ -1801,19 +1822,7 @@ impl App {
         if let Some(inhibitor) = task.idle_inhibitor.take() {
             inhibitor.destroy();
         }
-        // Window is reference counted by SCTK. Taking our handle below does
-        // not guarantee that WindowInner is dropped here, so relying on Drop
-        // can leave the compositor-side toplevel mapped until some unrelated
-        // callback releases the final clone. The close request is terminal:
-        // destroy the role explicitly and let the remaining surface/buffer
-        // objects drain independently. xdg-decoration requires the
-        // decoration to go first; Smithay disconnects us otherwise.
-        if let Some(decoration) = task.decoration.take() {
-            decoration.destroy();
-        }
-        if let Some(window) = task.window.as_ref() {
-            window.xdg_toplevel().destroy();
-        }
+        task.frame.take();
         task.window.take();
         task.unmap_requested = false;
         self.task_work
@@ -1930,8 +1939,7 @@ impl App {
                     && let (Some(manager), Some(window)) =
                         (self.idle_inhibit_manager.as_ref(), task.window.as_ref())
                 {
-                    task.idle_inhibitor =
-                        Some(manager.create_inhibitor(window.wl_surface(), qh, ()));
+                    task.idle_inhibitor = Some(manager.create_inhibitor(window, qh, ()));
                 }
             }
             EndpointAction::SetParent { object, parent } => {
@@ -1942,15 +1950,18 @@ impl App {
                 let parent = parent
                     .and_then(|parent| self.tasks.get(&parent))
                     .filter(|parent| !parent.closing)
-                    .and_then(|parent| parent.window.as_ref())
-                    .map(|window| window.xdg_toplevel().clone());
+                    .and_then(|parent| parent.frame.as_ref())
+                    .map(|frame| frame as *const libdecor::DecorFrame);
                 let task = self
                     .tasks
                     .get_mut(&object)
                     .ok_or(PresenterError::UnknownTask(object))?;
                 task.see_through = see_through;
-                if let Some(window) = task.window.as_ref().filter(|_| !task.closing) {
-                    window.xdg_toplevel().set_parent(parent.as_ref());
+                if let Some(frame) = task.frame.as_mut().filter(|_| !task.closing) {
+                    // SAFETY: parent frames are stable boxes within the map and no map
+                    // mutation occurs while this pointer is used.
+                    let parent = parent.map(|p| unsafe { &*p });
+                    frame.set_parent(parent);
                 }
             }
             EndpointAction::SetFullscreen { object, fullscreen } => {
@@ -1962,12 +1973,12 @@ impl App {
                     .get_mut(&object)
                     .ok_or(PresenterError::UnknownTask(object))?;
                 if task.fullscreen != fullscreen
-                    && let Some(window) = task.window.as_ref().filter(|_| !task.closing)
+                    && let Some(frame) = task.frame.as_mut().filter(|_| !task.closing)
                 {
                     if fullscreen {
-                        window.set_fullscreen(None);
+                        frame.fullscreen();
                     } else {
-                        window.unset_fullscreen();
+                        frame.unfullscreen();
                     }
                     task.fullscreen = fullscreen;
                 }
@@ -1979,7 +1990,7 @@ impl App {
                         .get(&object)
                         .filter(|task| task.accepts_present())
                 {
-                    let surface = task.window.as_ref().map(|window| window.wl_surface());
+                    let surface = task.window.as_ref();
                     self.activation.request(qh, object, &task.package, surface);
                 }
             }
@@ -2060,8 +2071,16 @@ impl App {
                     .with_lazy_render_targets()
                     .with_scene_presentation()
                     .with_task_density()
-                    .with_task_parents()
-                    .with_task_fullscreen();
+                    .with_task_parents();
+                // On desktop, an Android app hiding its status bar is still a
+                // normal resizable host window. Advertising task-fullscreen
+                // made immersive apps such as ATAK consume the entire output
+                // and removed the desktop window-management affordances.
+                let endpoint = if advertise_task_fullscreen(self.session_mode) {
+                    endpoint.with_task_fullscreen()
+                } else {
+                    endpoint
+                };
                 // Only a compositor that reports its keyboard's height lets
                 // Android lay windows out around it.
                 let endpoint = if self
@@ -2449,6 +2468,79 @@ impl App {
         (fixed_16_16(x), fixed_16_16(y))
     }
 
+    fn drain_libdecor(&mut self) {
+        let mut events = Vec::new();
+        for (object, task) in &mut self.tasks {
+            if let Some(frame) = task.frame.as_mut() {
+                events.extend(frame.drain().map(|event| (*object, event)));
+            }
+        }
+        for (object, event) in events {
+            match event {
+                libdecor::Event::Configure { width, height, state } => {
+                    self.configure_native(object, width, height, state)
+                }
+                libdecor::Event::Close => self.request_close_for(object),
+                libdecor::Event::CommitSurface => {
+                    if let Some(surface) = self.tasks.get(&object).and_then(TaskWindow::surface) {
+                        surface.commit();
+                    }
+                }
+                libdecor::Event::Error(error) => self.fail(&error),
+            }
+        }
+    }
+
+    fn configure_native(
+        &mut self,
+        object: TaskObjectId,
+        width: u32,
+        height: u32,
+        state: libdecor::WindowState,
+    ) {
+        let Some(task) = self.tasks.get_mut(&object) else { return };
+        if !task.accepts_present() { return; }
+        let suspended = state.suspended();
+        if task.suspended != suspended {
+            let before = task.visibility();
+            task.suspended = suspended;
+            task.hide_due = (suspended && task.layers.as_ref().is_some_and(|l| l.shows_android()))
+                .then(|| Instant::now() + HIDE_GRACE);
+            self.task_work.mark(object, readiness::CONFIG);
+            let (visibility, focused) = (task.visibility(), task.focused);
+            if visibility != before
+                && let Some(endpoint) = self.endpoint.as_ref()
+                && let Err(error) = endpoint.send_visibility(object, visibility, focused)
+            { self.fail(&error); return; }
+        }
+        let previous = task.resize.logical_size(task.logical_size);
+        let size = LogicalSize { width: width.max(1), height: height.max(1) };
+        if state.floating() {
+            task.floating_size = Some(size);
+        }
+        let state_changed = task.window_state != state;
+        task.window_state = state;
+        let remember = previous.is_some() && (state.floating() || state_changed && !state.tiled());
+        task.resize.configure(size, remember);
+        self.task_work.mark(object, readiness::RESIZE);
+    }
+
+    fn request_close_for(&mut self, object: TaskObjectId) {
+        let Some(endpoint) = self.endpoint.as_ref() else {
+            return;
+        };
+        match endpoint.send_close(object) {
+            Ok(()) => {
+                if let Some(task) = self.tasks.get_mut(&object) {
+                    task.unmap_requested = true;
+                    self.task_work
+                        .mark(object, readiness::UNMAP | readiness::CONFIG);
+                }
+            }
+            Err(error) => self.fail(&error),
+        }
+    }
+
     fn fail(&mut self, error: &dyn ToString) {
         self.fatal = Some(error.to_string());
     }
@@ -2567,105 +2659,6 @@ impl Dispatch<WpFractionalScaleV1, TaskObjectId> for App {
         if task.accepts_present() && task.resize.preferred_scale(scale, task.logical_size) {
             state.task_work.mark(*object, readiness::RESIZE);
         }
-    }
-}
-
-impl WindowHandler for App {
-    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
-        let object = self.tasks.iter().find_map(|(object, task)| {
-            task.window
-                .as_ref()
-                .is_some_and(|candidate| candidate.wl_surface() == window.wl_surface())
-                .then_some(*object)
-        });
-        if let Some(object) = object
-            && let Some(endpoint) = self.endpoint.as_ref()
-        {
-            match endpoint.send_close(object) {
-                Ok(()) => {
-                    if let Some(task) = self.tasks.get_mut(&object) {
-                        task.unmap_requested = true;
-                        self.task_work
-                            .mark(object, readiness::UNMAP | readiness::CONFIG);
-                    }
-                }
-                Err(error) => self.fail(&error),
-            }
-        }
-    }
-
-    fn configure(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        window: &Window,
-        configure: WindowConfigure,
-        _serial: u32,
-    ) {
-        let object = self.tasks.iter().find_map(|(object, task)| {
-            task.window
-                .as_ref()
-                .is_some_and(|candidate| candidate.wl_surface() == window.wl_surface())
-                .then_some(*object)
-        });
-        let Some(object) = object else {
-            return;
-        };
-        let task = self.tasks.get_mut(&object).expect("surface has a task");
-        if !task.accepts_present() {
-            return;
-        }
-        let suspended = configure.state.contains(WindowState::SUSPENDED);
-        if task.suspended != suspended {
-            let before = task.visibility();
-            task.suspended = suspended;
-            // Suspended windows take no layers: SurfaceFlinger composes the
-            // next frame into our own target, which replaces Android's buffers.
-            task.hide_due = (suspended && task.layers.as_ref().is_some_and(|l| l.shows_android()))
-                .then(|| Instant::now() + HIDE_GRACE);
-            self.task_work.mark(object, readiness::CONFIG);
-            let (visibility, focused) = (task.visibility(), task.focused);
-            if visibility != before
-                && let Some(endpoint) = self.endpoint.as_ref()
-                && let Err(error) = endpoint.send_visibility(object, visibility, focused)
-            {
-                self.fail(&error);
-                return;
-            }
-        }
-        let task = &self.tasks[&object];
-        let package = task.package.clone();
-        let previous = task.resize.logical_size(task.logical_size);
-        let requested_width = configure.new_size.0.map(NonZeroU32::get);
-        let requested_height = configure.new_size.1.map(NonZeroU32::get);
-        let size = previous.map_or_else(
-            || {
-                let bounds = configure
-                    .suggested_bounds
-                    .and_then(|(width, height)| LogicalSize::new(width, height).ok());
-                self.window_policy.resolve_initial(
-                    &package,
-                    requested_width,
-                    requested_height,
-                    bounds,
-                    self.host_logical_canvas_size(),
-                )
-            },
-            |previous| LogicalSize {
-                width: requested_width.unwrap_or(previous.width),
-                height: requested_height.unwrap_or(previous.height),
-            },
-        );
-        let remember = previous.is_some()
-            && !configure.is_resizing()
-            && !configure.is_maximized()
-            && !configure.is_fullscreen();
-        self.tasks
-            .get_mut(&object)
-            .expect("surface has a task")
-            .resize
-            .configure(size, remember);
-        self.task_work.mark(object, readiness::RESIZE);
     }
 }
 
@@ -3574,10 +3567,15 @@ impl ProvidesRegistryState for App {
     registry_handlers![OutputState, SeatState, frame_timeline::Registry];
 }
 
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
 smithay_client_toolkit::delegate_compositor!(App);
+smithay_client_toolkit::delegate_shm!(App);
 smithay_client_toolkit::delegate_output!(App);
-smithay_client_toolkit::delegate_xdg_shell!(App);
-smithay_client_toolkit::delegate_xdg_window!(App);
 smithay_client_toolkit::delegate_dmabuf!(App);
 wayland_client::delegate_dispatch!(App: [WpPresentationFeedback: smithay_client_toolkit::presentation_time::PresentationTimeData] => PresentationTimeState);
 smithay_client_toolkit::delegate_seat!(App);
@@ -3595,7 +3593,6 @@ wayland_client::delegate_noop!(App: ignore WpViewport);
 wayland_client::delegate_noop!(App: ignore ZwlrOutputPowerManagerV1);
 wayland_client::delegate_noop!(App: ignore ZwpIdleInhibitManagerV1);
 wayland_client::delegate_noop!(App: ignore ZwpIdleInhibitorV1);
-wayland_client::delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
 
 fn main() {
     eprintln!("DROIDLOOM_DIRECT_INPUT_ABI=1;");
@@ -3674,7 +3671,10 @@ fn run() -> Result<(), PresenterError> {
     let (globals, mut event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
-    let xdg_shell = XdgShell::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+    // SAFETY: `conn` owns this display and outlives the app/libdecor context.
+    let decor = unsafe { libdecor::DecorContext::new(conn.backend().display_ptr().cast()) }
+        .ok_or(PresenterError::Configuration("could not initialize libdecor"))?;
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
     let fractional_scale_manager: WpFractionalScaleManagerV1 = globals.bind(&qh, 1..=1, ())?;
     let dmabuf_state = DmabufState::new(&globals, &qh);
@@ -3727,7 +3727,8 @@ fn run() -> Result<(), PresenterError> {
         dmabuf_state,
         feedback: None,
         compositor,
-        xdg_shell,
+        shm,
+        decor,
         insets_manager: globals.bind(&qh, 1..=2, ()).ok(),
         frame_timeline_manager: globals.bind(&qh, 1..=1, ()).ok(),
         clock: clock::Clock::new(),
@@ -3738,6 +3739,7 @@ fn run() -> Result<(), PresenterError> {
         gbm,
         gpu_targets: std::cell::OnceCell::new(),
         listener,
+        session_mode,
         window_policy,
         densities: density::Densities::load(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME")),
         titles: titles::Titles::new(env::var_os("XDG_DATA_HOME"), env::var_os("HOME")),
@@ -3782,6 +3784,7 @@ fn run_presenter_loop(
     let mut layer_tasks = Vec::new();
     loop {
         event_queue.dispatch_pending(&mut app)?;
+        app.drain_libdecor();
         app.task_work.notify_fallback(Instant::now());
         app.unmap_requested_tasks()?;
         if let Some(error) = app.fatal.take() {
@@ -3833,7 +3836,7 @@ fn notify_ready() -> Result<(), PresenterError> {
 }
 
 fn poll_sources(
-    conn: &Connection,
+    _conn: &Connection,
     event_queue: &mut EventQueue<App>,
     app: &mut App,
     descriptors: &mut Vec<libc::pollfd>,
@@ -3861,17 +3864,11 @@ fn poll_sources(
     let fallback_deadline = app.task_work.deadline(now, RELEASE_POLL_FALLBACK);
     let stall_deadline = app.stalled_scene_deadline();
     let hide_deadline = app.hide_deadline();
-    // Pending Wayland events must be dispatched before sleeping. The previous
-    // fixed timeout masked a missed wakeup here when the socket was drained
-    // by another reader but our event queue still contained callbacks.
-    let Some(read_guard) = event_queue.prepare_read() else {
-        return Ok(());
-    };
     descriptors.clear();
     owners.clear();
     descriptors.extend([
         libc::pollfd {
-            fd: conn.as_fd().as_raw_fd(),
+            fd: app.decor.fd(),
             events: libc::POLLIN | if write_blocked { libc::POLLOUT } else { 0 },
             revents: 0,
         },
@@ -4030,13 +4027,7 @@ fn poll_sources(
         }
     }
     if descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-        match read_guard.read() {
-            Ok(_) => {}
-            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(PresenterError::Wayland(error.to_string())),
-        }
-    } else {
-        drop(read_guard);
+        app.decor.dispatch().map_err(|()| PresenterError::Wayland("libdecor dispatch failed".into()))?;
     }
     Ok(())
 }
@@ -4494,6 +4485,12 @@ mod tests {
     fn fractional_scale_rejects_invalid_or_oversized_dimensions() {
         assert!(scale_dimension(480, 0).is_err());
         assert!(scale_dimension(MAX_BUFFER_DIMENSION, 240).is_err());
+    }
+
+    #[test]
+    fn immersive_android_windows_stay_managed_on_desktop() {
+        assert!(!advertise_task_fullscreen(SessionMode::Desktop));
+        assert!(advertise_task_fullscreen(SessionMode::Mobile));
     }
 
     #[test]
